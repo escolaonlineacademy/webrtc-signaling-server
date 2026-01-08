@@ -1,0 +1,126 @@
+import { WebSocketServer } from "ws";
+import { RTCPeerConnection, nonstandard } from "wrtc";
+import { OpenAI } from "openai";
+
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+function pcmToWav(pcm, sampleRate) {
+  const headerSize = 44;
+  const byteRate = sampleRate * 2;
+  const blockAlign = 2;
+  const buffer = Buffer.alloc(headerSize + pcm.length);
+
+  buffer.write("RIFF", 0);
+  buffer.writeUInt32LE(buffer.length - 8, 4);
+  buffer.write("WAVE", 8);
+  buffer.write("fmt ", 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(byteRate, 28);
+  buffer.writeUInt16LE(blockAlign, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write("data", 36);
+  buffer.writeUInt32LE(pcm.length, 40);
+  pcm.copy(buffer, headerSize);
+
+  return buffer;
+}
+
+async function sendTtsChunk(socket, text) {
+  if (!text.trim()) return;
+  const mp3 = await openai.audio.speech.create({
+    model: "tts-1-hd",
+    voice: "onyx",
+    input: text,
+    speed: 0.9,
+  });
+  const buffer = Buffer.from(await mp3.arrayBuffer());
+  socket.send(buffer);
+}
+
+async function streamTeacherResponse(socket, message) {
+  const stream = await openai.chat.completions.create({
+    model: "gpt-4o",
+    stream: true,
+    messages: [
+      {
+        role: "system",
+        content:
+          "Você é o 'Professor Beto', um brasileiro nativo muito animado da Escolaonline academy. Sua missão é ensinar português brasileiro para árabes. Regras: 1. Fale como um brasileiro real (use gírias como 'Tudo bem cara', 'Beleza'). 2. Explique em ÁRABE as regras gramaticais. 3. Seja breve para manter a conversa rápida. 4. Se o aluno errar, corrija a pronúncia brasileira dele na hora.",
+      },
+      { role: "user", content: message },
+    ],
+  });
+
+  let buffer = "";
+  for await (const chunk of stream) {
+    const delta = chunk.choices[0]?.delta?.content ?? "";
+    if (!delta) continue;
+    buffer += delta;
+    if (buffer.length > 120 || /[.!؟?]\s$/.test(buffer)) {
+      const flush = buffer;
+      buffer = "";
+      await sendTtsChunk(socket, flush);
+    }
+  }
+  if (buffer.trim()) {
+    await sendTtsChunk(socket, buffer);
+  }
+}
+
+async function handleAudioChunk(socket, pcm, sampleRate) {
+  const wav = pcmToWav(pcm, sampleRate);
+  const audioFile = new File([wav], "chunk.wav", { type: "audio/wav" });
+
+  const transcription = await openai.audio.transcriptions.create({
+    file: audioFile,
+    model: "whisper-1",
+    language: "pt",
+  });
+
+  if (!transcription.text.trim()) return;
+  await streamTeacherResponse(socket, transcription.text);
+}
+
+const wss = new WebSocketServer({ port: 8080 });
+
+wss.on("connection", (socket) => {
+  const peerConnection = new RTCPeerConnection({
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+  });
+
+  peerConnection.onicecandidate = (event) => {
+    if (event.candidate) {
+      socket.send(JSON.stringify({ type: "ice", candidate: event.candidate }));
+    }
+  };
+
+  peerConnection.ontrack = (event) => {
+    if (event.track.kind !== "audio") return;
+    const audioSink = new nonstandard.RTCAudioSink(event.track);
+
+    audioSink.ondata = async ({ samples, sampleRate }) => {
+      const pcm = Buffer.from(samples.buffer);
+      await handleAudioChunk(socket, pcm, sampleRate);
+    };
+  };
+
+  socket.on("message", async (data) => {
+    const message = JSON.parse(data.toString());
+    if (message.type === "offer") {
+      await peerConnection.setRemoteDescription({ type: "offer", sdp: message.sdp });
+      const answer = await peerConnection.createAnswer();
+      await peerConnection.setLocalDescription(answer);
+      socket.send(JSON.stringify({ type: "answer", sdp: answer.sdp }));
+    }
+    if (message.type === "ice") {
+      await peerConnection.addIceCandidate(message.candidate);
+    }
+  });
+
+  socket.on("close", () => {
+    peerConnection.close();
+  });
+});
